@@ -303,6 +303,7 @@
         <option value="sv">Suédois</option>
       </select>
       <label>Coller une liste (téléphone,prénom,nom,pays,langue — ou juste le numéro)</label>
+      <p class="hint">Les doublons sont autorisés : 50 lignes identiques = 50 contacts distincts à appeler.</p>
       <textarea id="contactsCsv" rows="5" placeholder="+33612345678,Jean,Dupont&#10;+14155552671&#10;+393331234567,Maria,Rossi"></textarea>
       <button onclick="importerCsv()" id="btnImportCsv">Importer le texte collé</button>
       <label>Fichier Excel (.xlsx) ou CSV</label>
@@ -380,10 +381,10 @@
         <table style="margin-top:10px;">
           <thead><tr>
             <th>Date / Heure</th><th>Téléphone</th><th>Pays</th><th>Langue</th><th>Statut</th>
-            <th>Type de message</th><th>Msg lu</th>
-            <th>Tours</th><th>Durée</th><th>Action</th>
+            <th>Type de message</th><th>Écoute</th><th>Durée écoute</th>
+            <th>Tours</th><th>Durée appel</th><th>Action</th>
           </tr></thead>
-          <tbody id="appelsBody"><tr><td colspan="10" class="hint">Sélectionne une campagne.</td></tr></tbody>
+          <tbody id="appelsBody"><tr><td colspan="11" class="hint">Sélectionne une campagne.</td></tr></tbody>
         </table>
       </div>
       <p class="hint" id="appelsCompteur"></p>
@@ -590,7 +591,6 @@ async function sauverConfig() {
     await chargerEtat();
     await chargerStatutTelnyx();
     await chargerCampagnes();
-    await chargerListes();
     msg.innerHTML = '<div class="succes-msg">Configuration enregistrée et connexion vérifiée ✓</div>';
   } catch (e) {
     msg.innerHTML = `<div class="erreur-msg">Configuration enregistrée, mais la connexion a échoué : ${echapperHtml(e.message)}</div>`;
@@ -614,6 +614,8 @@ function changerVue(nom) {
   if (nom === 'config')    { chargerStatutTelnyx(); chargerReglagesDetection(); }
 }
 
+let dernierControleEtatAt = 0;
+
 window.addEventListener('load', () => {
   const urlStocke = localStorage.getItem('pgi_phoning_center_pro_workerUrl') || '';
   const keyStocke = localStorage.getItem('pgi_phoning_center_pro_apiKey')    || '';
@@ -623,10 +625,18 @@ window.addEventListener('load', () => {
   if (urlStocke && keyStocke) {
     chargerEtat();
     chargerDashboard();
-    chargerListes();
   }
   setInterval(majHorloge, 1000);
-  setInterval(() => { if (cfgOk()) chargerEtat(); }, 60000);
+  // Économie Cloudflare : un contrôle toutes les 5 minutes seulement, et jamais
+  // quand l'onglet navigateur est en arrière-plan.
+  setInterval(() => {
+    if (cfgOk() && document.visibilityState === 'visible') chargerEtat({ silencieux: true });
+  }, 300000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && cfgOk() && Date.now() - dernierControleEtatAt > 120000) {
+      chargerEtat({ silencieux: true });
+    }
+  });
   majHorloge();
 });
 
@@ -638,6 +648,8 @@ function majHorloge() {
 // ─────────────────────────────────────────────────────────────
 // APIFETCH CENTRALISÉ + NORMALISATION DES RÉPONSES
 // ─────────────────────────────────────────────────────────────
+function attendre(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
 async function apiFetch(chemin, options = {}) {
   const { url, key } = cfg();
   if (!url || !key) {
@@ -645,27 +657,52 @@ async function apiFetch(chemin, options = {}) {
     err.configManquante = true;
     throw err;
   }
+
+  const methode = String(options.method || 'GET').toUpperCase();
+  const lectureSeulement = methode === 'GET' || methode === 'HEAD';
+  // Les lectures sont sans effet de bord : on peut les retenter plusieurs fois
+  // sans risque de dupliquer une action. Les écritures restent à 1 tentative.
+  const maxTentatives = lectureSeulement ? 5 : 1;
   const sep = chemin.includes('?') ? '&' : '?';
-  let res;
-  try {
-    res = await fetch(url + chemin + sep + 'key=' + encodeURIComponent(key), {
-      ...options,
-      headers: { 'content-type': 'application/json', 'x-api-key': key, ...(options.headers || {}) }
-    });
-  } catch (e) {
-    throw new Error(`Impossible de joindre le Worker (${e.message}). Vérifie l'URL et ta connexion.`);
-  }
-  const texte = await res.text();
-  let data = null;
-  try { data = texte ? JSON.parse(texte) : null; } catch (_) { data = null; }
-  if (!res.ok) {
+  let derniereErreur = null;
+
+  for (let tentative = 1; tentative <= maxTentatives; tentative++) {
+    let res;
+    try {
+      res = await fetch(url + chemin + sep + 'key=' + encodeURIComponent(key), {
+        ...options,
+        headers: { 'content-type': 'application/json', 'x-api-key': key, ...(options.headers || {}) }
+      });
+    } catch (e) {
+      derniereErreur = new Error(`Impossible de joindre le Worker (${e.message}). Vérifie l'URL et ta connexion.`);
+      if (tentative < maxTentatives) { await attendre(Math.min(3000, 400 * tentative * tentative)); continue; }
+      throw derniereErreur;
+    }
+
+    const texte = await res.text();
+    let data = null;
+    try { data = texte ? JSON.parse(texte) : null; } catch (_) { data = null; }
+
+    if (res.ok) return data;
+
     const message = (data && (data.erreur || data.error || data.message)) || texte || `Erreur HTTP ${res.status}`;
     const err = new Error(message);
     err.status = res.status;
     err.data = data;
+    derniereErreur = err;
+
+    const transitoire = lectureSeulement && (
+      res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504 ||
+      data?.code === 'D1_TEMPORAIRE'
+    );
+    if (transitoire && tentative < maxTentatives) {
+      await attendre(Math.min(3000, 450 * tentative * tentative));
+      continue;
+    }
     throw err;
   }
-  return data;
+
+  throw derniereErreur || new Error('Erreur de communication avec le Worker.');
 }
 
 async function appel(chemin, options) { const d = await apiFetch(chemin, options); return { json: async () => d, ok: true }; }
@@ -685,24 +722,42 @@ function num(v, def) { const n = Number(v); return Number.isFinite(n) ? n : (def
 // ─────────────────────────────────────────────────────────────
 // ÉTAT DES CONNEXIONS (aligné Worker v14)
 // ─────────────────────────────────────────────────────────────
-async function chargerEtat() {
+let dernierEtatValide = null;
+let echecsEtatConsecutifs = 0;
+
+function rendreEtatConnexion(e) {
+  const items = [
+    ['worker', 'Worker'],
+    ['base_donnees', 'Base D1'],
+    ['telephonie_telnyx', 'Telnyx'],
+    ['url_base_configuree', 'URL cron'],
+    ['mode_message_unique', 'Message unique'],
+    ['amd_greeting_end_systematique', 'AMD greeting_end'],
+  ];
+  let html = items.map(([k, libelle]) => `<span class="puce ${e[k] ? 'ok' : 'off'}">${libelle}</span>`).join('');
+  if ('appels_actifs' in e) {
+    const max = e.max_concurrent_calls ?? 1;
+    html += `<span class="puce info">Canaux : ${e.appels_actifs}/${max}</span>`;
+  }
+  document.getElementById('etatBar').innerHTML = html;
+}
+
+async function chargerEtat({ silencieux = false } = {}) {
+  dernierControleEtatAt = Date.now();
   try {
     const e = await apiFetch('/api/etat');
-    const items = [
-      ['worker', 'Worker'],
-      ['base_donnees', 'Base D1'],
-      ['telephonie_telnyx', 'Telnyx'],
-      ['url_base_configuree', 'URL cron'],
-      ['mode_message_unique', 'Message unique'],
-      ['amd_greeting_end_systematique', 'AMD greeting_end'],
-    ];
-    let html = items.map(([k, libelle]) => `<span class="puce ${e[k] ? 'ok' : 'off'}">${libelle}</span>`).join('');
-    if ('appels_actifs' in e) {
-      const max = e.max_concurrent_calls ?? 1;
-      html += `<span class="puce info">Canaux : ${e.appels_actifs}/${max}</span>`;
-    }
-    document.getElementById('etatBar').innerHTML = html;
+    dernierEtatValide = e;
+    echecsEtatConsecutifs = 0;
+    rendreEtatConnexion(e);
   } catch (err) {
+    echecsEtatConsecutifs++;
+    // Un échec isolé ne signifie pas que le Worker est réellement hors ligne.
+    // Chaque contrôle fait déjà jusqu'à 5 tentatives ; le rouge n'apparaît qu'après
+    // 3 contrôles complets consécutifs en échec.
+    if (!err.configManquante && dernierEtatValide && echecsEtatConsecutifs < 3) {
+      if (!silencieux) rendreEtatConnexion(dernierEtatValide);
+      return;
+    }
     document.getElementById('etatBar').innerHTML =
       `<span class="puce off">Worker : non connecté${err.configManquante ? '' : ' — ' + echapperHtml(err.message)}</span>`;
   }
@@ -1096,7 +1151,7 @@ function parserTextePaste(texte) {
   });
 }
 
-const CHUNK_FRONT = 5000;
+const CHUNK_FRONT = 9900;
 
 async function importerAvecRetour(listeId, contacts, langue_defaut, boutonId) {
   const msg = document.getElementById('importMsg');
@@ -1193,6 +1248,23 @@ async function importerDepuisUrl() {
 // ─────────────────────────────────────────────────────────────
 // CAMPAGNES
 // ─────────────────────────────────────────────────────────────
+async function chargerListesLegeresPourCampagnes() {
+  try {
+    const reponse = await apiFetch('/api/listes?leger=1');
+    const listes = normaliserListe(reponse, ['results', 'listes']);
+    const options = listes.map(l => `<option value="${l.id}">${echapperHtml(l.nom)}</option>`).join('');
+    const campListe = document.getElementById('campListe');
+    if (campListe) {
+      const v = campListe.value;
+      campListe.innerHTML = options;
+      if (v && [...campListe.options].some(o => o.value === v)) campListe.value = v;
+    }
+    return listes;
+  } catch (_) {
+    return [];
+  }
+}
+
 function lireChampsFormulaire(prefix) {
   const g = id => document.getElementById(prefix + id);
   return {
@@ -1262,7 +1334,7 @@ async function chargerCampagnes() {
       const sel = document.getElementById(id);
       if (sel) { const v = sel.value; sel.innerHTML = options; if (v && [...sel.options].some(o => o.value === v)) sel.value = v; }
     });
-    await chargerListes();
+    await chargerListesLegeresPourCampagnes();
   } catch (e) {
     document.getElementById('listeCampagnes').innerHTML = `<div class="erreur-msg">Impossible de charger les campagnes : ${echapperHtml(e.message)}</div>`;
   }
@@ -1354,7 +1426,7 @@ async function ouvrirModifCampagne(id) {
   document.getElementById('editAuto').checked             = !!c.automatisation_active;
 
   try {
-    const reponseListes = await apiFetch('/api/listes');
+    const reponseListes = await apiFetch('/api/listes?leger=1');
     const listes = normaliserListe(reponseListes, ['results', 'listes']);
     document.getElementById('editListe').innerHTML =
       listes.map(l => `<option value="${l.id}" ${l.id == c.liste_id?'selected':''}>${echapperHtml(l.nom)}</option>`).join('');
@@ -1430,13 +1502,57 @@ function rendreStats(conteneurId, s, options) {
   document.getElementById(conteneurId).innerHTML = html;
 }
 
+function lireCacheStats(cle) {
+  try {
+    const brut = localStorage.getItem(cle);
+    if (!brut) return null;
+    const obj = JSON.parse(brut);
+    return obj && obj.data ? obj : null;
+  } catch (_) { return null; }
+}
+
+function ecrireCacheStats(cle, data) {
+  try { localStorage.setItem(cle, JSON.stringify({ ts: Date.now(), data })); } catch (_) {}
+}
+
+function effacerCacheStatsCampagne(id) {
+  try { localStorage.removeItem(`pgi_stats_campagne_${id}`); } catch (_) {}
+}
+
+function effacerTousCachesStats() {
+  try {
+    localStorage.removeItem('pgi_stats_globales_cache');
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('pgi_stats_campagne_')) localStorage.removeItem(k);
+    }
+  } catch (_) {}
+}
+
+function afficherStatsDegradees(conteneurId, cache, e) {
+  const box = document.getElementById(conteneurId);
+  if (!box) return;
+  if (cache?.data) {
+    rendreStats(conteneurId, cache.data, { maxConcurrent: cache.data.max_concurrent_calls });
+    const ageMin = Math.max(0, Math.round((Date.now() - Number(cache.ts || Date.now())) / 60000));
+    box.insertAdjacentHTML('beforeend', `<div class="hint" style="grid-column:1/-1;margin-top:8px;">D1 momentanément indisponible — dernières statistiques connues (${ageMin} min). Nouvelle tentative au prochain rafraîchissement.</div>`);
+  } else {
+    const detail = e?.data?.code === 'D1_READ_LIMIT'
+      ? 'Quota D1 journalier atteint. Les données sont conservées ; Cloudflare réactive les lectures après la remise à zéro du quota.'
+      : 'Statistiques momentanément indisponibles. Nouvelle tentative automatique au prochain rafraîchissement.';
+    box.innerHTML = `<div class="hint">${echapperHtml(detail)}</div>`;
+  }
+}
+
 async function chargerDashboard() {
   await chargerCampagnes();
+  const cleCache = 'pgi_stats_globales_cache';
   try {
     const s = await apiFetch('/api/stats');
+    ecrireCacheStats(cleCache, s);
     rendreStats('statsGlobales', s, { maxConcurrent: s.max_concurrent_calls });
   } catch (e) {
-    document.getElementById('statsGlobales').innerHTML = `<div class="erreur-msg">Impossible de charger les stats globales : ${echapperHtml(e.message)}</div>`;
+    afficherStatsDegradees('statsGlobales', lireCacheStats(cleCache), e);
   }
   if (document.getElementById('dashboardCampagneSelect').value) chargerStatsCampagne();
 }
@@ -1444,22 +1560,26 @@ async function chargerDashboard() {
 async function chargerStatsCampagne() {
   const id = document.getElementById('dashboardCampagneSelect').value;
   if (!id) { document.getElementById('statsCampagne').innerHTML = ''; return; }
+  const cleCache = `pgi_stats_campagne_${id}`;
   try {
     const s = await apiFetch(`/api/campagnes/${id}/stats`);
+    ecrireCacheStats(cleCache, s);
     rendreStats('statsCampagne', s);
   } catch (e) {
-    document.getElementById('statsCampagne').innerHTML = `<div class="erreur-msg">Erreur : ${echapperHtml(e.message)}</div>`;
+    afficherStatsDegradees('statsCampagne', lireCacheStats(cleCache), e);
   }
 }
 
 async function chargerStatsRapport() {
   const id = document.getElementById('rapportsCampagneSelect').value;
   if (!id) { document.getElementById('statsRapport').innerHTML = ''; return; }
+  const cleCache = `pgi_stats_campagne_${id}`;
   try {
     const s = await apiFetch(`/api/campagnes/${id}/stats`);
+    ecrireCacheStats(cleCache, s);
     rendreStats('statsRapport', s);
   } catch (e) {
-    document.getElementById('statsRapport').innerHTML = `<div class="erreur-msg">Erreur : ${echapperHtml(e.message)}</div>`;
+    afficherStatsDegradees('statsRapport', lireCacheStats(cleCache), e);
   }
 }
 
@@ -1482,6 +1602,7 @@ async function remettreMetriquesCampagneBoardAZero() {
       method: 'POST',
       body: JSON.stringify({ confirmer: true })
     });
+    effacerCacheStatsCampagne(id);
     await chargerStatsCampagne();
     if (String(document.getElementById('rapportsCampagneSelect')?.value || '') === id) {
       await chargerStatsRapport();
@@ -1506,6 +1627,7 @@ async function remettreToutesMetriquesAZero() {
       body: JSON.stringify({ confirmer: true })
     });
 
+    effacerTousCachesStats();
     await chargerDashboard();
     if (document.getElementById('rapportsCampagneSelect').value) {
       await chargerStatsRapport();
@@ -1537,23 +1659,41 @@ function formaterDateHeure(brut) {
 // `resultat` pour cet affichage.
 function classifierMessage(a) {
   const tours = num(a.tours);
-  const messageLu = tours >= 1;
-  const messageRepondeurLu = a.resultat === 'repondeur';
-  const messageHumainLu = messageLu && !messageRepondeurLu;
-  return { messageLu, messageRepondeurLu, messageHumainLu };
+  const messageLu = tours >= 1; // compatibilité interne : signifie désormais « message démarré »
+  const messageRepondeurLu = a.resultat === 'repondeur' && messageLu;
+  const messageHumainLu = a.resultat === 'humain_confirme' && messageLu;
+  const ecouteComplete = Number(a.message_ecoute_jusquau_bout || 0) === 1;
+  const ecouteInterrompue = Number(a.message_interrompu || 0) === 1;
+  let libelleEcoute = '<span class="badge non">—</span>';
+  if (ecouteInterrompue) {
+    libelleEcoute = a.resultat === 'repondeur'
+      ? '<span class="badge erreur">Interrompu avant la fin</span>'
+      : '<span class="badge erreur">Raccroché avant la fin</span>';
+  } else if (ecouteComplete) {
+    libelleEcoute = '<span class="badge oui">Écouté jusqu’au bout</span>';
+  } else if (messageLu) {
+    libelleEcoute = '<span class="badge non">Fin non déterminée</span>';
+  }
+  const ecouteSecondes = Number.isFinite(Number(a.message_ecoute_secondes)) && a.message_ecoute_secondes !== null && a.message_ecoute_secondes !== ''
+    ? Math.max(0, Math.round(Number(a.message_ecoute_secondes)))
+    : null;
+  const libelleDureeEcoute = ecouteSecondes === null
+    ? '<span class="hint">—</span>'
+    : `<span>${ecouteSecondes}s</span>`;
+  return { messageLu, messageRepondeurLu, messageHumainLu, ecouteComplete, ecouteInterrompue, libelleEcoute, ecouteSecondes, libelleDureeEcoute };
 }
 
 async function chargerAppels() {
   const id = document.getElementById('rapportsCampagneSelect').value;
   const corps = document.getElementById('appelsBody');
-  if (!id) { corps.innerHTML = '<tr><td colspan="10" class="hint">Sélectionne une campagne.</td></tr>'; document.getElementById('appelsCompteur').textContent=''; return; }
-  corps.innerHTML = '<tr><td colspan="10" class="hint">Chargement…</td></tr>';
+  if (!id) { corps.innerHTML = '<tr><td colspan="11" class="hint">Sélectionne une campagne.</td></tr>'; document.getElementById('appelsCompteur').textContent=''; return; }
+  corps.innerHTML = '<tr><td colspan="11" class="hint">Chargement…</td></tr>';
   try {
     const reponse = await apiFetch(`/api/campagnes/${id}/appels`);
     derniersAppels = normaliserListe(reponse, ['results']);
     rendreAppels();
   } catch (e) {
-    corps.innerHTML = `<tr><td colspan="10"><div class="erreur-msg">Erreur : ${echapperHtml(e.message)}</div></td></tr>`;
+    corps.innerHTML = `<tr><td colspan="11"><div class="erreur-msg">Erreur : ${echapperHtml(e.message)}</div></td></tr>`;
   }
 }
 
@@ -1568,7 +1708,7 @@ function rendreAppels() {
   document.getElementById('appelsCompteur').textContent = `${appels.length} appel(s) affiché(s) sur ${derniersAppels.length} au total.`;
 
   corps.innerHTML = appels.length ? appels.map(a => {
-    const { messageLu, messageRepondeurLu, messageHumainLu } = classifierMessage(a);
+    const { messageLu, messageRepondeurLu, messageHumainLu, libelleEcoute, libelleDureeEcoute } = classifierMessage(a);
     const typeMsg = messageRepondeurLu
       ? '<span class="badge repondeurmsg">Répondeur</span>'
       : messageHumainLu
@@ -1583,14 +1723,15 @@ function rendreAppels() {
       <td>${echapperHtml(a.langue || '—')}</td>
       <td><span class="badge ${a.statut}">${a.statut}</span></td>
       <td>${typeMsg}</td>
-      <td>${messageLu ? '<span class="badge oui">Oui</span>' : '<span class="badge non">Non</span>'}</td>
+      <td>${libelleEcoute}</td>
+      <td>${libelleDureeEcoute}</td>
       <td>${num(a.tours)}</td>
       <td>${num(a.duree_secondes)}s</td>
       <td>${bloque
         ? `<button class="small orange" onclick="event.stopPropagation();cloturerAppel('${a.call_uuid}')">Clôturer</button>`
         : ''}</td>
     </tr>`;
-  }).join('') : '<tr><td colspan="10" class="hint">Aucun appel ne correspond.</td></tr>';
+  }).join('') : '<tr><td colspan="11" class="hint">Aucun appel ne correspond.</td></tr>';
 }
 
 async function cloturerAppel(callUuid) {
@@ -1649,7 +1790,7 @@ async function ouvrirAppel(callUuid) {
   try { a = await apiFetch(`/api/appels/${callUuid}`); }
   catch (e) { alert('Erreur : ' + e.message); return; }
 
-  const { messageLu, messageRepondeurLu, messageHumainLu } = classifierMessage(a);
+  const { messageLu, messageRepondeurLu, messageHumainLu, libelleEcoute, libelleDureeEcoute } = classifierMessage(a);
 
   let dateHeureDetail = a.created_at || '';
   try {
@@ -1673,16 +1814,18 @@ async function ouvrirAppel(callUuid) {
     <div class="modal-section"><b>Date et heure</b>${dateHeureDetail || '—'}</div>
     <div class="modal-section"><b>Statut</b><span class="badge ${a.statut}">${a.statut}</span></div>
     <div class="modal-section"><b>Pays / Langue</b>${a.pays||'—'} / ${a.langue||'—'}</div>
-    <div class="modal-section"><b>Type de message lu</b>${
+    <div class="modal-section"><b>Type de message</b>${
       messageRepondeurLu ? '<span class="badge repondeurmsg">Message répondeur</span>'
       : messageHumainLu ? '<span class="badge humainmsg">Message humain</span>'
-      : '<span class="badge non">Aucun message lu</span>'
+      : '<span class="badge non">Aucun message démarré</span>'
     }</div>
+    <div class="modal-section"><b>Écoute du message</b>${libelleEcoute}</div>
+    <div class="modal-section"><b>Durée d’écoute du message</b>${libelleDureeEcoute}</div>
     <div class="modal-section"><b>Répondeur détecté (AMD)</b>${a.repondeur_detecte ? '<span class="badge oui">Oui</span>' : '<span class="badge non">Non</span>'}</div>
-    <div class="modal-section"><b>Durée</b>${num(a.duree_secondes)}s — ${num(a.tours)} tour(s)</div>
+    <div class="modal-section"><b>Durée totale de l’appel</b>${num(a.duree_secondes)}s — ${num(a.tours)} tour(s)</div>
     ${a.resultat ? `<div class="modal-section"><b>Résultat technique (diagnostic)</b><span class="hint">${echapperHtml(a.resultat)}</span></div>` : ''}
     ${sectionsLegacy.map(([label, val]) => `<div class="modal-section"><b>${label}</b>${echapperHtml(String(val))}</div>`).join('')}
-    ${transcript ? `<div class="modal-section"><b>Historique du message lu</b>${transcript}</div>` : ''}
+    ${transcript ? `<div class="modal-section"><b>Historique du message</b>${transcript}</div>` : ''}
     <div class="modal-section"><b>Identifiant technique (diagnostic)</b><span class="hint">${echapperHtml(callUuid)}</span></div>
     ${(a.statut==='en_cours' || a.statut==='repondu') ? `<button class="orange" onclick="cloturerAppel('${callUuid}');fermerModal()">Clôturer cet appel bloqué</button>` : ''}
     <button class="secondaire" onclick="fermerModal()">Fermer</button>`;
