@@ -1,0 +1,26 @@
+{
+  "id": "/pgi-Phoning-center-pro.github.io/",
+  "name": "PGI Phoning Center Pro",
+  "short_name": "PGI Phoning",
+  "lang": "fr",
+  "start_url": "/pgi-Phoning-center-pro.github.io/",
+  "scope": "/pgi-Phoning-center-pro.github.io/",
+  "display": "standalone",
+  "background_color": "#0d0e11",
+  "theme_color": "#0d0e11",
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/pgi-Phoning-center-pro.github.io/favicon.png?v=2",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pgi-Phoning-center-pro.github.io/apple-touch-icon.png?v=2",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
